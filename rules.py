@@ -8,9 +8,23 @@ TRACKER_HINTS = (
     "hotjar.com", "segment.io", "segment.com", "amplitude.com",
     "mixpanel.com", "clarity.ms", "fullstory.com"
 )
-VIEWABILITY_WORDS = ("viewability", "viewable", "impression", "intersectionobserver")
-BEHAVIOR_WORDS = ("click", "scroll", "mousemove", "pointer", "keypress", "session-replay",
-                  "heatmap", "interaction", "behavior")
+FINDING_WEIGHTS = {
+    "known_tracker_domain_hint": 40,
+    "third_party_request": 15,
+    "behavioral_api_call": 20,
+    "behavioral_listener_registered": 10,
+    "behavioral_event_observed": 5,
+    "viewability_signal": 5,
+    "persistent_storage": 10,
+    "api_call": 5,
+}
+
+
+def risk_weight(finding: dict) -> int:
+    base = FINDING_WEIGHTS.get(finding.get("category", ""), 0)
+    conf = finding.get("confidence", "low")
+    mult = {"high": 1.0, "medium": 0.7, "low": 0.4}.get(conf, 0.4)
+    return int(round(base * mult))
 
 
 def classify_request(url: str, resource_type: str) -> dict:

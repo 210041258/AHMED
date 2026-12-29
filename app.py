@@ -1,139 +1,321 @@
 from __future__ import annotations
 
 import json
-import sys
+import time
+import multiprocessing as mp
+from abc import ABC, abstractmethod
+from collections import Counter
+from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from PySide6.QtCore import QThread, Signal
-from PySide6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QLabel, QLineEdit, QPushButton, QSpinBox, QTextEdit, QFileDialog,
-    QMessageBox
-)
-from detect_tracking.scanner import run_scan
+from typing import Any, Callable, Optional
+
+from playwright.sync_api import sync_playwright, Browser, BrowserContext, Page
+
+from detect_tracking.rules import classify_request, classify_api_event, risk_weight
+from detect_tracking.utils import registrable_domain, sha256_json
+
+VERSION = "0.1.0"
 
 
-class ScanWorker(QThread):
-    log = Signal(str)
-    finished_report = Signal(dict)
-    failed = Signal(str)
+# ── Data objects ──────────────────────────────────────────────────────
 
-    def __init__(self, url: str, seconds: int):
-        super().__init__()
-        self.url = url
-        self.seconds = seconds
-
-    def run(self):
-        try:
-            report = run_scan(self.url, self.seconds, self.log.emit)
-            self.finished_report.emit(report)
-        except Exception as exc:
-            self.failed.emit(f"{type(exc).__name__}: {exc}")
+@dataclass(frozen=True)
+class ScanConfig:
+    url: str
+    seconds: int
+    headless: bool = False
+    timeout_ms: int = 60_000
+    poll_interval_ms: int = 500
 
 
-class MainWindow(QMainWindow):
-    def __init__(self):
-        super().__init__()
-        self.setWindowTitle("Detect Tracking — Forensic Desktop")
-        self.resize(900, 650)
-        self.report = None
-        root = QWidget()
-        layout = QVBoxLayout(root)
+@dataclass
+class Finding:
+    category: str
+    severity: str
+    confidence: str
+    evidence: dict[str, Any]
+    interpretation: str
 
-        title = QLabel("Detect Tracking")
-        title.setStyleSheet("font-size: 26px; font-weight: 800; color: #1e3a8a; margin-bottom: 4px;")
-        layout.addWidget(title)
-        subtitle = QLabel("Local browser-session inspection. Use only on sites you are authorized to test.")
-        subtitle.setStyleSheet("color: #6b7280; font-style: italic; margin-bottom: 8px;")
-        layout.addWidget(subtitle)
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
-        row = QHBoxLayout()
-        self.url = QLineEdit()
-        self.url.setPlaceholderText("https://example.com")
-        row.addWidget(QLabel("URL"))
-        row.addWidget(self.url, 1000)
-        row.addWidget(QLabel("Seconds"))
-        self.seconds = QSpinBox()
-        self.seconds.setRange(10, 3000000)
-        self.seconds.setValue(5)
-        row.addWidget(self.seconds)
-        layout.addLayout(row)
 
-        buttons = QHBoxLayout()
-        self.start_btn = QPushButton("Start forensic scan")
-        self.start_btn.clicked.connect(self.start_scan)
-        buttons.addWidget(self.start_btn)
-        self.save_btn = QPushButton("Save JSON report")
-        self.save_btn.setEnabled(False)
-        self.save_btn.clicked.connect(self.save_report)
-        buttons.addWidget(self.save_btn)
-        layout.addLayout(buttons)
+@dataclass
+class ScanReport:
+    tool: str = "Detect Tracking"
+    version: str = VERSION
+    scan_started_utc: float = 0.0
+    scan_finished_utc: float = 0.0
+    target_url: str = ""
+    target_registrable_domain: str = ""
+    methodology: str = (
+        "Instrumented Playwright Chromium session; heuristic classification."
+    )
+    summary: dict[str, int] = field(default_factory=dict)
+    tracking_risk_score: int = 0
+    findings: list[Finding] = field(default_factory=list)
+    requests: list[dict[str, Any]] = field(default_factory=list)
+    instrumentation_events: list[dict[str, Any]] = field(default_factory=list)
+    storage_snapshots: list[dict[str, Any]] = field(default_factory=list)
+    console_errors: list[dict[str, Any]] = field(default_factory=list)
+    page_errors: list[dict[str, Any]] = field(default_factory=list)
+    integrity: dict[str, Any] = field(default_factory=dict)
 
-        self.output = QTextEdit()
-        self.output.setReadOnly(False)
-        self.output.setPlaceholderText("Scan log and findings will appear here…")
-        layout.addWidget(self.output, 1000)
-        self.setCentralWidget(root)
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tool": self.tool,
+            "version": self.version,
+            "scan_started_utc": self.scan_started_utc,
+            "scan_finished_utc": self.scan_finished_utc,
+            "target_url": self.target_url,
+            "target_registrable_domain": self.target_registrable_domain,
+            "methodology": self.methodology,
+            "summary": self.summary,
+            "tracking_risk_score": self.tracking_risk_score,
+            "findings": [f.to_dict() for f in self.findings],
+            "requests": self.requests,
+            "instrumentation_events": self.instrumentation_events,
+            "storage_snapshots": self.storage_snapshots,
+            "console_errors": self.console_errors,
+            "page_errors": self.page_errors,
+            "integrity": self.integrity,
+        }
 
-    def start_scan(self):
-        url = self.url.text().strip()
-        if not url.startswith(("http://", "https://")):
-            QMessageBox.warning(self, "Invalid URL", "Enter a complete http:// or https:// URL.")
-            return
-        self.report = None
-        self.save_btn.setEnabled(False)
-        self.start_btn.setEnabled(False)
-        self.output.clear()
-        self.worker = ScanWorker(url, self.seconds.value())
-        self.worker.log.connect(self.output.append)
-        self.worker.finished_report.connect(self.on_finished)
-        self.worker.failed.connect(self.on_failed)
-        self.worker.start()
+    def to_json(self, indent: int = 2) -> str:
+        return json.dumps(self.to_dict(), indent=indent)
 
-    def on_finished(self, report):
-        self.report = report
-        self.start_btn.setEnabled(True)
-        self.save_btn.setEnabled(True)
-        counts = report.get("summary", {})
-        self.output.append("\n=== SCAN COMPLETE ===")
-        self.output.append(json.dumps(counts, indent=2))
-        self.output.append("\nReview the JSON report. Heuristic labels are leads, not proof.")
 
-    def on_failed(self, message):
-        self.start_btn.setEnabled(True)
-        self.output.append(f"\nERROR: {message}")
-        QMessageBox.critical(self, "Scan failed", message)
+# ── Abstract rule interfaces (polymorphism) ───────────────────────────
 
-    def save_report(self):
-        if not self.report:
-            return
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Save forensic report", "detect_tracking_report.json", "JSON (*.json)"
+class RequestClassifier(ABC):
+    @abstractmethod
+    def classify(self, url: str, resource_type: str) -> dict[str, Any]:
+        ...
+
+
+class ApiEventClassifier(ABC):
+    @abstractmethod
+    def classify(self, event: dict[str, Any]) -> Finding:
+        ...
+
+
+class RiskScorer(ABC):
+    @abstractmethod
+    def weight(self, finding: Finding) -> int:
+        ...
+
+
+class DefaultRequestClassifier(RequestClassifier):
+    def classify(self, url: str, resource_type: str) -> dict[str, Any]:
+        return classify_request(url, resource_type)
+
+
+class DefaultApiEventClassifier(ApiEventClassifier):
+    def classify(self, event: dict[str, Any]) -> Finding:
+        result = classify_api_event(event)
+        return Finding(
+            category=result.get("category", "unknown"),
+            severity=result.get("severity", "info"),
+            confidence=result.get("confidence", "low"),
+            evidence=result.get("evidence", {}),
+            interpretation=result.get("interpretation", ""),
         )
-        if path:
-            Path(path).write_text(json.dumps(self.report, indent=2), encoding="utf-8")
-            self.output.append(f"Report saved: {path}")
 
 
-if __name__ == "__main__":
-    app = QApplication(sys.argv)
-    app.setStyleSheet("""
-        QWidget { background-color: #f6f7fb; color: #1f2937; font-family: 'Segoe UI', Arial, sans-serif; font-size: 13px; }
-        QMainWindow { background-color: #f6f7fb; }
-        QLabel { color: #1f2937; }
-        QLineEdit, QTextEdit, QSpinBox {
-            background-color: #ffffff; border: 1px solid #d1d5db; border-radius: 6px;
-            padding: 6px 8px; color: #111827;
-        }
-        QLineEdit:focus, QTextEdit:focus, QSpinBox:focus { border: 1px solid #3b82f6; }
-        QPushButton {
-            background-color: #3b82f6; color: #ffffff; border: none; border-radius: 6px;
-            padding: 8px 14px; font-weight: 600;
-        }
-        QPushButton:hover { background-color: #2563eb; }
-        QPushButton:pressed { background-color: #1d4ed8; }
-        QPushButton:disabled { background-color: #9ca3af; color: #f3f4f6; }
-        QSpinBox::up-button, QSpinBox::down-button { width: 16px; border: none; }
-    """)
-    window = MainWindow()
-    window.show()
-    sys.exit(app.exec())
+class DefaultRiskScorer(RiskScorer):
+    def weight(self, finding: Finding) -> int:
+        return risk_weight(finding.to_dict())
+
+
+# ── Browser session management ────────────────────────────────────────
+
+class BrowserSession:
+    """Encapsulates Playwright browser lifecycle."""
+
+    def __init__(self, headless: bool = False) -> None:
+        self._playwright = sync_playwright().start()
+        self._browser: Optional[Browser] = None
+        self._context: Optional[BrowserContext] = None
+        self._page: Optional[Page] = None
+        self._headless = headless
+
+    def launch(self, init_script_path: str) -> Page:
+        self._browser = self._playwright.chromium.launch(headless=self._headless)
+        self._context = self._browser.new_context(ignore_https_errors=False)
+        self._context.add_init_script(path=init_script_path)
+        self._page = self._context.new_page()
+        return self._page
+
+    def close(self) -> None:
+        if self._context:
+            self._context.close()
+        if self._browser:
+            self._browser.close()
+        self._playwright.stop()
+
+    @property
+    def page(self) -> Optional[Page]:
+        return self._page
+
+    @property
+    def context(self) -> Optional[BrowserContext]:
+        return self._context
+
+
+# ── Main scanner (orchestrator) ──────────────────────────────────────
+
+class TrackingScanner:
+    """Orchestrates a forensic tracking scan using OOP composition."""
+
+    INSTRUMENTATION_JS = Path(__file__).with_name("instrumentation.js")
+
+    def __init__(
+        self,
+        request_classifier: Optional[RequestClassifier] = None,
+        api_event_classifier: Optional[ApiEventClassifier] = None,
+        risk_scorer: Optional[RiskScorer] = None,
+    ) -> None:
+        self._request_classifier = request_classifier or DefaultRequestClassifier()
+        self._api_event_classifier = api_event_classifier or DefaultApiEventClassifier()
+        self._risk_scorer = risk_scorer or DefaultRiskScorer()
+
+    def scan(self, config: ScanConfig, log: Callable[[str], None]) -> ScanReport:
+        report = ScanReport()
+        report.scan_started_utc = time.time()
+        report.target_url = config.url
+        report.target_registrable_domain = registrable_domain(config.url)
+
+        site_domain = report.target_registrable_domain
+        requests: list[dict[str, Any]] = []
+        events: list[dict[str, Any]] = []
+        storage: list[dict[str, Any]] = []
+        console_errors: list[dict[str, Any]] = []
+        page_errors: list[dict[str, Any]] = []
+
+        log("Launching isolated Chromium. No existing browser profile is used.")
+
+        session = BrowserSession(headless=config.headless)
+        try:
+            page = session.launch(str(self.INSTRUMENTATION_JS))
+
+            def on_request(req) -> None:
+                domain = registrable_domain(req.url)
+                item = {
+                    "timestamp": time.time(),
+                    "url": req.url[:2000],
+                    "method": req.method,
+                    "resource_type": req.resource_type,
+                    "domain": domain,
+                    "third_party": bool(domain and domain != site_domain),
+                }
+                item.update(self._request_classifier.classify(req.url, req.resource_type))
+                requests.append(item)
+
+            page.on("request", on_request)
+            page.on("console", lambda msg: console_errors.append(
+                {"timestamp": time.time(), "type": msg.type, "text": msg.text[:500]}
+            ) if msg.type == "error" else None)
+            page.on("pageerror", lambda exc: page_errors.append(
+                {"timestamp": time.time(), "message": str(exc)[:500]}
+            ))
+
+            log(f"Navigating to {config.url}")
+            try:
+                page.goto(config.url, wait_until="domcontentloaded", timeout=config.timeout_ms)
+            except Exception as exc:
+                log(f"Navigation note: {exc}")
+
+            log(f"Browser is open for {config.seconds} seconds. Interact with the page if needed.")
+            deadline = time.time() + config.seconds
+            while time.time() < deadline:
+                page.wait_for_timeout(config.poll_interval_ms)
+                try:
+                    snap = page.evaluate("""() => ({
+                      events: window.__dt_events || [],
+                      cookies: document.cookie.split(';').filter(Boolean).map(x => x.split('=')[0].trim()),
+                      local: Object.keys(localStorage || {}),
+                      session: Object.keys(sessionStorage || {}),
+                      indexedDB: !!window.indexedDB,
+                      title: document.title,
+                      url: location.href
+                    })""")
+                    events = snap.get("events", [])
+                    storage = [{
+                        "timestamp": time.time(),
+                        "cookies_visible_to_js": snap.get("cookies", []),
+                        "local_storage_keys": snap.get("local", []),
+                        "session_storage_keys": snap.get("session", []),
+                        "indexeddb_api_available": snap.get("indexedDB", False),
+                    }]
+                except Exception:
+                    pass
+
+            log("Collecting final browser instrumentation snapshot.")
+            try:
+                final_events = page.evaluate("() => window.__dt_events || []")
+                events = final_events
+            except Exception:
+                pass
+        finally:
+            session.close()
+
+        findings = self._build_findings(requests, events)
+
+        summary = Counter(f.category for f in findings)
+        risk_score = min(100, sum(self._risk_scorer.weight(f) for f in findings))
+
+        report.scan_finished_utc = time.time()
+        report.summary = dict(summary)
+        report.tracking_risk_score = risk_score
+        report.findings = findings
+        report.requests = requests
+        report.instrumentation_events = events
+        report.storage_snapshots = storage
+        report.console_errors = console_errors
+        report.page_errors = page_errors
+
+        flow_hash = sha256_json([{"url": r.get("url"), "method": r.get("method")} for r in requests])
+        report.integrity["sha256_request_flow"] = flow_hash
+
+        log(f"Captured {len(requests)} requests and {len(events)} instrumentation events.")
+        return report
+
+    def _build_findings(
+        self,
+        requests: list[dict[str, Any]],
+        events: list[dict[str, Any]],
+    ) -> list[Finding]:
+        findings: list[Finding] = []
+
+        for req in requests:
+            if req.get("third_party"):
+                findings.append(Finding(
+                    category="third_party_request",
+                    severity="info",
+                    confidence="medium",
+                    evidence={"url": req["url"], "resource_type": req["resource_type"]},
+                    interpretation=(
+                        "Request went to a different registrable domain; "
+                        "this is not by itself proof of tracking."
+                    ),
+                ))
+
+        for event in events:
+            if event.get("kind") in (
+                "api_call",
+                "viewability_signal",
+                "page_listener_registered",
+                "behavioral_event_observed",
+            ):
+                findings.append(self._api_event_classifier.classify(event))
+
+        return findings
+
+
+# ── Module-level convenience function (backward compatible) ───────────
+
+def run_scan(url: str, seconds: int, log: Callable[[str], None]) -> dict[str, Any]:
+    scanner = TrackingScanner()
+    config = ScanConfig(url=url, seconds=seconds)
+    report = scanner.scan(config, log)
+    return report.to_dict()
